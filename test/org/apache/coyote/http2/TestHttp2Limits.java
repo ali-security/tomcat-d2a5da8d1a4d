@@ -209,7 +209,7 @@ public class TestHttp2Limits extends Http2TestBase {
         // 500ms per frame write delay to give server a chance to process the
         // stream reset and the connection reset before the request is fully
         // sent.
-        doTestHeaderLimits(1, 32*1024, 1024, 500, FailureMode.CONNECTION_RESET);
+        doTestHeaderLimits(1, 32*1024, 1024, 500, FailureMode.STREAM_RESET_THEN_CONNECTION_RESET);
     }
 
 
@@ -231,6 +231,64 @@ public class TestHttp2Limits extends Http2TestBase {
     public void testHeaderLimits10x512k() throws Exception {
         // Bug 60232
         doTestHeaderLimits(10, 512*1024, FailureMode.CONNECTION_RESET);
+    }
+
+
+    /*
+     * CVE-2024-24549. Header limits must be enforced as each HEADERS /
+     * CONTINUATION frame is processed rather than only once the END_HEADERS
+     * flag has been received, else the stream is not reset until a client
+     * chooses to end the header block.
+     */
+    @Test
+    public void testHeaderCountLimitBeforeEndOfHeaders() throws Exception {
+        // Exceeds default maxHeaderCount
+        doTestHeaderLimitsBeforeEndOfHeaders(200, 1);
+    }
+
+
+    @Test
+    public void testHeaderSizeLimitBeforeEndOfHeaders() throws Exception {
+        // Exceeds default maxHeaderSize but not the swallow limit
+        doTestHeaderLimitsBeforeEndOfHeaders(1, 12*1024);
+    }
+
+
+    private void doTestHeaderLimitsBeforeEndOfHeaders(int headerCount, int headerSize)
+            throws Exception {
+        List<String[]> customHeaders = new ArrayList<>();
+        StringBuilder headerValue = new StringBuilder(headerSize);
+        for (int i = 0; i < headerSize; i++) {
+            headerValue.append('a');
+        }
+        String v = headerValue.toString();
+        for (int i = 0; i < headerCount; i++) {
+            customHeaders.add(new String[] {"X-TomcatTest" + i, v});
+        }
+
+        enableHttp2();
+        configureAndStartWebApplication();
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        ByteBuffer headersPayload = ByteBuffer.allocate(16 * 1024);
+        populateHeadersPayload(headersPayload, customHeaders, "/simple");
+
+        // Send a single HEADERS frame that does NOT set END_HEADERS so the
+        // header block is never completed
+        byte[] frameHeader = new byte[9];
+        ByteUtil.setThreeBytes(frameHeader, 0, headersPayload.limit());
+        frameHeader[3] = FrameType.HEADERS.getIdByte();
+        // Flags. End of stream
+        frameHeader[4] = 0x01;
+        ByteUtil.set31Bits(frameHeader, 5, 3);
+        writeFrame(frameHeader, headersPayload);
+
+        // The stream must be reset without waiting for the end of the headers
+        parser.readFrame(true);
+        Assert.assertEquals("3-RST-[11]\n", output.getTrace());
     }
 
 
@@ -327,6 +385,13 @@ public class TestHttp2Limits extends Http2TestBase {
             Assert.assertNull(e);
             break;
         }
+        case STREAM_RESET_THEN_CONNECTION_RESET: {
+            // Expect a stream reset
+            parser.readFrame(true);
+            Assert.assertEquals("3-RST-[11]\n", output.getTrace());
+            output.clearTrace();
+        }
+        //$FALL-THROUGH$
         case CONNECTION_RESET: {
             // This message uses i18n and needs to be used in a regular
             // expression (since we don't know the connection ID). Generate the
@@ -582,6 +647,10 @@ public class TestHttp2Limits extends Http2TestBase {
             Assert.assertEquals("3-RST-[11]\n", output.getTrace());
             break;
         }
+        case STREAM_RESET_THEN_CONNECTION_RESET: {
+            Assert.fail("Not used");
+            break;
+        }
         case CONNECTION_RESET: {
             // NIO2 can sometimes send window updates depending timing
             skipWindowSizeFrames();
@@ -604,6 +673,7 @@ public class TestHttp2Limits extends Http2TestBase {
         NONE,
         STREAM_RESET,
         CONNECTION_RESET,
+        STREAM_RESET_THEN_CONNECTION_RESET,
 
     }
 
